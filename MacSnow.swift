@@ -24,6 +24,8 @@ struct Snowflake: Identifiable {
 // --- 2. GLOBAL CONTROLLER STATE ---
 
 // Integrates speed over time, so a speed change leaves every flake where it is.
+// Times are system uptime: a wall clock stepping back would make the phase
+// negative and hide every flake above the screen.
 struct FallClock {
     private var anchorTime: TimeInterval
     private var anchorPhase: Double = 0
@@ -50,7 +52,7 @@ class SnowSettings: ObservableObject {
 
     @Published var speedMultiplier: Double {
         didSet {
-            fallClock.setSpeed(speedMultiplier, at: Date.timeIntervalSinceReferenceDate)
+            fallClock.setSpeed(speedMultiplier, at: ProcessInfo.processInfo.systemUptime)
             Self.defaults.set(speedMultiplier, forKey: "speedMultiplier")
         }
     }
@@ -76,7 +78,7 @@ class SnowSettings: ObservableObject {
         _speedMultiplier = Published(initialValue: speed)
         _sizeMultiplier = Published(initialValue: defaults.double(forKey: "sizeMultiplier"))
         _behindWindows = Published(initialValue: defaults.bool(forKey: "behindWindows"))
-        fallClock = FallClock(speed: speed, now: Date.timeIntervalSinceReferenceDate)
+        fallClock = FallClock(speed: speed, now: ProcessInfo.processInfo.systemUptime)
     }
 }
 
@@ -185,11 +187,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     func rebuildSnowWindows() {
 
-        // Keep it this way: closing the old windows before opening the new
-        // ones leaves no window when the control panel is closed, and
-        // applicationShouldTerminateAfterLastWindowClosed quits the app.
+        // Keep it this way: with the control panel closed, a moment without
+        // snow windows quits the app through
+        // applicationShouldTerminateAfterLastWindowClosed. So an empty screen
+        // list keeps the old windows, and new windows open before old ones close.
+        let screens = NSScreen.screens
+        guard !screens.isEmpty else { return }
+
         let oldWindows = snowWindows
-        snowWindows = NSScreen.screens.map(makeSnowWindow)
+        snowWindows = screens.map(makeSnowWindow)
         oldWindows.forEach { $0.close() }
     }
 
@@ -245,6 +251,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
+        for window in snowWindows {
+            window.level = .normal
+        }
+
         let ownPID = Int(ProcessInfo.processInfo.processIdentifier)
 
         let frontmostPID = NSWorkspace.shared.frontmostApplication?
@@ -290,8 +300,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // Place snow immediately below the foreground window
 
         for window in snowWindows {
-
-            window.level = .normal
 
             window.order(
                 .below,
@@ -510,7 +518,7 @@ struct SnowCanvasView: View {
                         let timeSeconds = timeline.date.timeIntervalSince1970
 
                         let fallPhase = settings.fallClock.phase(
-                            at: timeline.date.timeIntervalSinceReferenceDate
+                            at: ProcessInfo.processInfo.systemUptime
                         )
 
                         for flake in flakes {
