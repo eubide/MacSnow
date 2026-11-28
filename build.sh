@@ -1,15 +1,21 @@
 #!/bin/bash
 set -euo pipefail
 
-VERSION="1.1"
 BUNDLE_ID="com.github.eubide.MacSnow"
 MIN_MACOS="14.0"
 
 cd "$(dirname "$0")"
 
+VERSION=$(sed -nE '1s|^// --- MacSnow ([0-9.]+),.*|\1|p' MacSnow.swift)
+if [ -z "$VERSION" ]; then
+    echo "First line of MacSnow.swift must read '// --- MacSnow <version>, ...'" >&2
+    exit 1
+fi
+BUILD_NUMBER=$(git rev-list --count HEAD)
+
 BUILD="build"
 APP="$BUILD/MacSnow.app"
-ZIP="$BUILD/MacSnow-$VERSION.zip"
+ZIP="$BUILD/MacSnow.app.zip"
 
 rm -rf "$BUILD"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
@@ -49,7 +55,7 @@ cat > "$APP/Contents/Info.plist" <<EOF
     <key>CFBundleShortVersionString</key>
     <string>$VERSION</string>
     <key>CFBundleVersion</key>
-    <string>$VERSION</string>
+    <string>$BUILD_NUMBER</string>
     <key>CFBundleIconFile</key>
     <string>MacSnow</string>
     <key>LSMinimumSystemVersion</key>
