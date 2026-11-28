@@ -12,6 +12,7 @@ import CoreGraphics
 struct Snowflake: Identifiable {
     let id = UUID()
     var initialX: CGFloat
+    var initialY: CGFloat
     var speedMultiplier: CGFloat
     var size: CGFloat
     var opacity: Double
@@ -22,11 +23,61 @@ struct Snowflake: Identifiable {
 
 // --- 2. GLOBAL CONTROLLER STATE ---
 
+// Integrates speed over time, so a speed change leaves every flake where it is.
+struct FallClock {
+    private var anchorTime: TimeInterval
+    private var anchorPhase: Double = 0
+    private var speed: Double
+
+    init(speed: Double, now: TimeInterval) {
+        self.speed = speed
+        self.anchorTime = now
+    }
+
+    func phase(at time: TimeInterval) -> Double {
+        anchorPhase + (time - anchorTime) * speed
+    }
+
+    mutating func setSpeed(_ newSpeed: Double, at time: TimeInterval) {
+        anchorPhase = phase(at: time)
+        anchorTime = time
+        speed = newSpeed
+    }
+}
+
 class SnowSettings: ObservableObject {
-    @Published var speedMultiplier: Double = 1.5
-    @Published var sizeMultiplier: Double = 1.0
+    private static let defaults = UserDefaults.standard
+
+    @Published var speedMultiplier: Double {
+        didSet {
+            fallClock.setSpeed(speedMultiplier, at: Date.timeIntervalSinceReferenceDate)
+            Self.defaults.set(speedMultiplier, forKey: "speedMultiplier")
+        }
+    }
+    @Published var sizeMultiplier: Double {
+        didSet { Self.defaults.set(sizeMultiplier, forKey: "sizeMultiplier") }
+    }
     @Published var isSnowing: Bool = true
-    @Published var behindWindows: Bool = false
+    @Published var behindWindows: Bool {
+        didSet { Self.defaults.set(behindWindows, forKey: "behindWindows") }
+    }
+
+    private(set) var fallClock: FallClock
+
+    init() {
+        let defaults = Self.defaults
+        defaults.register(defaults: [
+            "speedMultiplier": 1.5,
+            "sizeMultiplier": 1.0,
+            "behindWindows": false
+        ])
+
+        let speed = defaults.double(forKey: "speedMultiplier")
+        _speedMultiplier = Published(initialValue: speed)
+        _sizeMultiplier = Published(initialValue: defaults.double(forKey: "sizeMultiplier"))
+        _behindWindows = Published(initialValue: defaults.bool(forKey: "behindWindows"))
+        fallClock = FallClock(speed: speed, now: Date.timeIntervalSinceReferenceDate)
+    }
 }
 
 // --- 3. MAIN APPLICATION LIFECYCLE ---
@@ -51,49 +102,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     var settingsObserver: AnyCancellable?
     var workspaceObserver: NSObjectProtocol?
+    var screenObserver: NSObjectProtocol?
 
     let settings = SnowSettings()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
 
-        // Create transparent snow overlay for each monitor
-
-        for screen in NSScreen.screens {
-
-            let frame = screen.frame
-
-            let snowWindow = NSWindow(
-                contentRect: frame,
-                styleMask: [.borderless],
-                backing: .buffered,
-                defer: false
-            )
-
-            snowWindow.isOpaque = false
-            snowWindow.backgroundColor = .clear
-            snowWindow.hasShadow = false
-
-            snowWindow.level = .mainMenu + 1
-            snowWindow.ignoresMouseEvents = true
-
-            snowWindow.collectionBehavior = [
-                .canJoinAllSpaces,
-                .stationary,
-                .ignoresCycle
-            ]
-
-            let contentView = NSHostingView(
-                rootView: SnowCanvasView(
-                    screenSize: frame.size,
-                    settings: settings
-                )
-            )
-
-            snowWindow.contentView = contentView
-            snowWindow.makeKeyAndOrderFront(nil)
-
-            snowWindows.append(snowWindow)
-        }
+        rebuildSnowWindows()
 
         // Create control panel
 
@@ -151,7 +166,69 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             )
         }
 
+        screenObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+
+            guard let self = self else { return }
+
+            self.rebuildSnowWindows()
+            self.updateSnowWindowLevels(
+                behind: self.settings.behindWindows
+            )
+        }
+
         updateSnowWindowLevels(behind: settings.behindWindows)
+    }
+
+    func rebuildSnowWindows() {
+
+        // Keep it this way: closing the old windows before opening the new
+        // ones leaves no window when the control panel is closed, and
+        // applicationShouldTerminateAfterLastWindowClosed quits the app.
+        let oldWindows = snowWindows
+        snowWindows = NSScreen.screens.map(makeSnowWindow)
+        oldWindows.forEach { $0.close() }
+    }
+
+    func makeSnowWindow(for screen: NSScreen) -> NSWindow {
+
+        let frame = screen.frame
+
+        let snowWindow = NSWindow(
+            contentRect: frame,
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+
+        snowWindow.isOpaque = false
+        snowWindow.backgroundColor = .clear
+        snowWindow.hasShadow = false
+        snowWindow.isReleasedWhenClosed = false
+
+        snowWindow.level = .mainMenu + 1
+        snowWindow.ignoresMouseEvents = true
+
+        snowWindow.collectionBehavior = [
+            .canJoinAllSpaces,
+            .stationary,
+            .ignoresCycle
+        ]
+
+        let contentView = NSHostingView(
+            rootView: SnowCanvasView(
+                screenSize: frame.size,
+                settings: settings
+            )
+        )
+
+        snowWindow.contentView = contentView
+        snowWindow.makeKeyAndOrderFront(nil)
+
+        return snowWindow
     }
 
     // Position snow relative to the foreground application window
@@ -247,6 +324,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         if let observer = workspaceObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(observer)
         }
+        if let observer = screenObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
     }
 }
 
@@ -329,8 +409,8 @@ struct ControlPanelView: View {
                     Spacer()
 
                     Text(
-                        settings.speedMultiplier < 1.5 ? "Heavy" :
-                        settings.speedMultiplier > 2.5 ? "Blizzard" : "Gentle"
+                        settings.speedMultiplier < 5 ? "Gentle" :
+                        settings.speedMultiplier < 10 ? "Heavy" : "Blizzard"
                     )
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
@@ -338,7 +418,7 @@ struct ControlPanelView: View {
 
                 Slider(
                     value: $settings.speedMultiplier,
-                    in: 2.0...15.0
+                    in: 1.0...15.0
                 )
                 .disabled(!settings.isSnowing)
             }
@@ -401,6 +481,9 @@ struct SnowCanvasView: View {
                     initialX: CGFloat.random(
                         in: -50...screenSize.width + 50
                     ),
+                    initialY: CGFloat.random(
+                        in: 0...screenSize.height + 60
+                    ),
                     speedMultiplier: CGFloat.random(in: 30...90),
                     size: CGFloat.random(in: 5...10),
                     opacity: Double.random(in: 0.65...0.95),
@@ -420,11 +503,15 @@ struct SnowCanvasView: View {
 
             if settings.isSnowing {
 
-                TimelineView(.animation) { timeline in
+                TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
 
                     Canvas { context, size in
 
                         let timeSeconds = timeline.date.timeIntervalSince1970
+
+                        let fallPhase = settings.fallClock.phase(
+                            at: timeline.date.timeIntervalSinceReferenceDate
+                        )
 
                         for flake in flakes {
 
@@ -434,18 +521,15 @@ struct SnowCanvasView: View {
                                 continue
                             }
 
-                            let currentGlobalSpeed =
-                                CGFloat(settings.speedMultiplier)
-
                             let currentGlobalSize =
                                 CGFloat(settings.sizeMultiplier)
 
                             // Calculate falling position
 
                             let calculatedFall =
+                                flake.initialY +
                                 flake.speedMultiplier *
-                                currentGlobalSpeed *
-                                CGFloat(timeSeconds * 0.5)
+                                CGFloat(fallPhase * 0.5)
 
                             let currentY =
                                 calculatedFall.truncatingRemainder(
