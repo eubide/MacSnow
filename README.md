@@ -28,5 +28,5 @@ Because this application is built independently without an official Apple Develo
 
 1. Download the attached MacSnow.app.zip file from the assets section below and unzip it.
 2. Drag MacSnow.app into your local Applications folder.
-3. Do not double-click the app to open it first. Instead, Right-click (or Control-click) the app icon and select Open.
-4. When the security prompt pops up asking to confirm the unverified developer, click Open to grant a permanent, local system exception.
+3. On macOS 14: do not double-click the app to open it first. Instead, Right-click (or Control-click) the app icon, select Open, and click Open again in the security prompt to grant a permanent, local system exception.
+4. On macOS 15 and later: double-click the app once and close the warning with Done. Then open System Settings > Privacy & Security, scroll down to Security, click Open Anyway next to the MacSnow message, enter your login password, and click Open when the warning reappears.
