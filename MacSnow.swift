@@ -11,14 +11,96 @@ import CoreGraphics
 
 struct Snowflake: Identifiable {
     let id = UUID()
-    var initialX: CGFloat
+    // 0 is the far plane, 1 the near one. Size, opacity, fall speed and how
+    // far the air moves the flake all follow it, so the field reads as depth.
+    var depth: CGFloat
     var initialY: CGFloat
     var speedMultiplier: CGFloat
-    var size: CGFloat
-    var opacity: Double
-    var swingWidth: CGFloat
-    var swingSpeed: Double
+    var seed: UInt64
     var type: Int
+
+    var size: CGFloat { 4 + depth * 8 }
+    var opacity: Double { 0.45 + Double(depth) * 0.5 }
+    var parallax: CGFloat { 0.35 + depth * 0.65 }
+}
+
+struct FlakePose {
+    var x: CGFloat
+    var y: CGFloat
+    var spin: Double
+    var squash: CGFloat
+}
+
+struct SplitMix64: RandomNumberGenerator {
+    var state: UInt64
+
+    mutating func next() -> UInt64 {
+        state &+= 0x9E3779B97F4A7C15
+        var z = state
+        z = (z ^ (z >> 30)) &* 0xBF58476D1CE4E5B9
+        z = (z ^ (z >> 27)) &* 0x94D049BB133111EB
+        return z ^ (z >> 31)
+    }
+}
+
+extension Snowflake {
+
+    // Every random trait of one trip down the screen comes from (seed, trip),
+    // so each trip starts elsewhere and moves differently without keeping
+    // per-frame state.
+    // The dip peaks at 6 * parallax * 0.55 px/s; keep it under the slowest
+    // fall (smallest speedMultiplier * 0.5 at the slider minimum) or flakes
+    // float upward.
+    func pose(fall: CGFloat, time: Double, wind: CGFloat, screen: CGSize) -> FlakePose {
+        let span = screen.height + 60
+        let trip = (fall / span).rounded(.down)
+        var rng = SplitMix64(
+            state: seed ^ (UInt64(bitPattern: Int64(trip)) &* 0x9E3779B97F4A7C15)
+        )
+
+        let startX = CGFloat.random(in: 0...1, using: &rng)
+        let swayWidth = CGFloat.random(in: 6...16, using: &rng) * parallax
+        let swayFreq1 = Double.random(in: 0.25...0.55, using: &rng)
+        let swayFreq2 = Double.random(in: 0.7...1.3, using: &rng)
+        let swayPhase1 = Double.random(in: 0...(2 * .pi), using: &rng)
+        let swayPhase2 = Double.random(in: 0...(2 * .pi), using: &rng)
+        let maxTilt = Double.random(in: 25...55, using: &rng) * .pi / 180
+        let tiltFreq = Double.random(in: 0.6...1.4, using: &rng)
+        let tiltPhase = Double.random(in: 0...(2 * .pi), using: &rng)
+        let spinRate = Double.random(in: 4...14, using: &rng)
+            * (Bool.random(using: &rng) ? 1 : -1)
+        let spinStart = Double.random(in: 0...360, using: &rng)
+
+        let swing = swayFreq1 * time + swayPhase1
+        let sway = (0.65 * sin(swing) + 0.35 * sin(swayFreq2 * time + swayPhase2))
+            * Double(swayWidth)
+        let dip = 3 * Double(parallax) * cos(2 * swing)
+
+        let wrapWidth = screen.width + 100
+        var x = (startX * wrapWidth + wind * parallax + CGFloat(sway))
+            .truncatingRemainder(dividingBy: wrapWidth)
+        if x < 0 { x += wrapWidth }
+
+        let tilt = maxTilt * sin(tiltFreq * time + tiltPhase)
+
+        return FlakePose(
+            x: x - 50,
+            y: fall - trip * span - 30 + CGFloat(dip),
+            spin: spinStart + spinRate * time,
+            squash: CGFloat(cos(tilt))
+        )
+    }
+}
+
+// Breeze shared by every flake: a light steady drift plus two slow gusts.
+// It returns the displacement, the integral of the wind speed, so flakes
+// move continuously however long the app runs.
+enum Wind {
+    static func offset(at time: Double) -> CGFloat {
+        let steady = 5 * time
+        let gusts = -14 / 0.13 * cos(0.13 * time) - 6 / 0.47 * cos(0.47 * time + 1.3)
+        return CGFloat(steady + gusts)
+    }
 }
 
 // --- 2. GLOBAL CONTROLLER STATE ---
@@ -484,23 +566,22 @@ struct SnowCanvasView: View {
 
         for _ in 0..<flakeCount {
 
+            let depth = pow(CGFloat.random(in: 0...1), 1.5)
+
             temporaryFlakes.append(
                 Snowflake(
-                    initialX: CGFloat.random(
-                        in: -50...screenSize.width + 50
-                    ),
+                    depth: depth,
                     initialY: CGFloat.random(
                         in: 0...screenSize.height + 60
                     ),
-                    speedMultiplier: CGFloat.random(in: 30...90),
-                    size: CGFloat.random(in: 5...10),
-                    opacity: Double.random(in: 0.65...0.95),
-                    swingWidth: CGFloat.random(in: 6...18),
-                    swingSpeed: Double.random(in: 0.4...1.2),
+                    speedMultiplier: 25 + depth * 55 + CGFloat.random(in: -6...6),
+                    seed: UInt64.random(in: 0...UInt64.max),
                     type: Int.random(in: 0...2)
                 )
             )
         }
+
+        temporaryFlakes.sort { $0.depth < $1.depth }
 
         _flakes = State(initialValue: temporaryFlakes)
     }
@@ -511,15 +592,17 @@ struct SnowCanvasView: View {
 
             if settings.isSnowing {
 
-                TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
+                TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { _ in
+
+                    // Keep it outside the Canvas: SwiftUI redraws the Canvas
+                    // only when its closure captures a value that changed.
+                    let time = ProcessInfo.processInfo.systemUptime
 
                     Canvas { context, size in
 
-                        let timeSeconds = timeline.date.timeIntervalSince1970
+                        let fallPhase = settings.fallClock.phase(at: time)
 
-                        let fallPhase = settings.fallClock.phase(
-                            at: ProcessInfo.processInfo.systemUptime
-                        )
+                        let wind = Wind.offset(at: time)
 
                         for flake in flakes {
 
@@ -539,37 +622,20 @@ struct SnowCanvasView: View {
                                 flake.speedMultiplier *
                                 CGFloat(fallPhase * 0.5)
 
-                            let currentY =
-                                calculatedFall.truncatingRemainder(
-                                    dividingBy: screenSize.height + 60
-                                ) - 30
-
-                            // Calculate horizontal movement
-
-                            let currentSway =
-                                sin(timeSeconds * flake.swingSpeed) *
-                                Double(flake.swingWidth)
-
-                            let currentX =
-                                flake.initialX + CGFloat(currentSway)
+                            let pose = flake.pose(
+                                fall: calculatedFall,
+                                time: time,
+                                wind: wind,
+                                screen: screenSize
+                            )
 
                             var innerContext = context
 
                             innerContext.opacity = flake.opacity
 
                             innerContext.translateBy(
-                                x: currentX,
-                                y: currentY
-                            )
-
-                            // Calculate rotation
-
-                            let calculatedRotation =
-                                timeSeconds *
-                                Double(flake.speedMultiplier * 0.2)
-
-                            innerContext.rotate(
-                                by: Angle(degrees: calculatedRotation)
+                                x: pose.x,
+                                y: pose.y
                             )
 
                             // Calculate flake size
@@ -579,9 +645,15 @@ struct SnowCanvasView: View {
 
                             let scale = dynamicSize / 30.0
 
+                            // Squash before spinning, so the tilt narrows
+                            // the flake along the screen's horizontal axis
                             innerContext.scaleBy(
-                                x: scale,
+                                x: scale * pose.squash,
                                 y: scale
+                            )
+
+                            innerContext.rotate(
+                                by: Angle(degrees: pose.spin)
                             )
 
                             innerContext.draw(
