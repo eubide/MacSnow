@@ -6,6 +6,7 @@ import SwiftUI
 import AppKit
 import Combine
 import CoreGraphics
+import IOKit.ps
 
 // --- 1. SNOWFLAKE DATA MODEL ---
 
@@ -142,6 +143,7 @@ class SnowSettings: ObservableObject {
         didSet { Self.defaults.set(sizeMultiplier, forKey: "sizeMultiplier") }
     }
     @Published var isSnowing: Bool = true
+    @Published var isSavingPower: Bool = false
     @Published var behindWindows: Bool {
         didSet { Self.defaults.set(behindWindows, forKey: "behindWindows") }
     }
@@ -187,6 +189,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     var settingsObserver: AnyCancellable?
     var workspaceObserver: NSObjectProtocol?
     var screenObserver: NSObjectProtocol?
+    var powerModeObserver: NSObjectProtocol?
+    var powerSourceRunLoopSource: CFRunLoopSource?
 
     let settings = SnowSettings()
 
@@ -265,6 +269,38 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         updateSnowWindowLevels(behind: settings.behindWindows)
+
+        powerModeObserver = NotificationCenter.default.addObserver(
+            forName: Notification.Name.NSProcessInfoPowerStateDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.updatePowerSaving()
+        }
+
+        let context = Unmanaged.passUnretained(self).toOpaque()
+
+        if let source = IOPSNotificationCreateRunLoopSource({ context in
+            guard let context = context else { return }
+            Unmanaged<AppDelegate>.fromOpaque(context)
+                .takeUnretainedValue()
+                .updatePowerSaving()
+        }, context)?.takeRetainedValue() {
+            CFRunLoopAddSource(CFRunLoopGetMain(), source, .defaultMode)
+            powerSourceRunLoopSource = source
+        }
+
+        updatePowerSaving()
+    }
+
+    func updatePowerSaving() {
+
+        let powerSource = IOPSGetProvidingPowerSourceType(nil)?
+            .takeUnretainedValue() as String?
+
+        settings.isSavingPower =
+            ProcessInfo.processInfo.isLowPowerModeEnabled ||
+            powerSource == kIOPMBatteryPowerKey
     }
 
     func rebuildSnowWindows() {
@@ -416,6 +452,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
         if let observer = screenObserver {
             NotificationCenter.default.removeObserver(observer)
+        }
+        if let observer = powerModeObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        if let source = powerSourceRunLoopSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .defaultMode)
         }
     }
 }
@@ -592,7 +634,9 @@ struct SnowCanvasView: View {
 
             if settings.isSnowing {
 
-                TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { _ in
+                TimelineView(.animation(
+                    minimumInterval: settings.isSavingPower ? 1.0 / 15.0 : 1.0 / 30.0
+                )) { _ in
 
                     // Keep it outside the Canvas: SwiftUI redraws the Canvas
                     // only when its closure captures a value that changed.
